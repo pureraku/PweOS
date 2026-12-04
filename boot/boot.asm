@@ -24,6 +24,16 @@ start:
     ; Save BIOS boot drive number
     mov [boot_drive], dl
 
+    ; Require BIOS EDD/LBA reads, needed for USB hard-disk boot.
+    mov ah, 0x41
+    mov bx, 0x55AA
+    int 0x13
+    jc disk_error
+    cmp bx, 0xAA55
+    jne disk_error
+    test cx, 1
+    jz disk_error
+
     ; Display loading message
     mov si, msg_loading
     call print_string
@@ -67,23 +77,21 @@ print_string:
 ; Disk reading routine: loads KERNEL_SECTORS starting from sector LBA 1
 ; ------------------------------------------------------------------------------
 load_kernel:
-    mov ax, KERNEL_LOAD_SEG
-    mov es, ax
-    mov bx, KERNEL_LOAD_OFF     ; Destination ES:BX = 0x1000:0x0000 (0x10000)
-    mov si, 1                   ; Starting LBA: sector 1 (0-indexed, sector 2 on floppy)
+    mov word [dap_count], 1
+    mov word [dap_offset], KERNEL_LOAD_OFF
+    mov word [dap_segment], KERNEL_LOAD_SEG
+    mov dword [dap_lba_low], 1
+    mov dword [dap_lba_high], 0
     mov di, KERNEL_SECTORS
 
 .read_loop:
     test di, di
     jz .read_done
 
-    ; Convert LBA in SI to CHS
-    mov ax, si
-    call lba_to_chs
-
-    ; Issue BIOS Read Sectors: AH=0x02, AL=1 sector
-    mov ax, 0x0201
+    ; Read one sector per call for broad BIOS compatibility.
     mov dl, [boot_drive]
+    mov si, dap
+    mov ah, 0x42
     int 0x13
     jnc .read_ok
 
@@ -92,18 +100,16 @@ load_kernel:
     mov dl, [boot_drive]
     int 0x13
 
-    mov ax, si
-    call lba_to_chs
-    mov ax, 0x0201
+    mov si, dap
     mov dl, [boot_drive]
+    mov ah, 0x42
     int 0x13
     jc disk_error
 
 .read_ok:
-    mov ax, es
-    add ax, 0x20
-    mov es, ax
-    inc si
+    add word [dap_segment], 0x20
+    add dword [dap_lba_low], 1
+    adc dword [dap_lba_high], 0
     dec di
     jmp .read_loop
 
@@ -116,27 +122,6 @@ disk_error:
 .halt:
     hlt
     jmp .halt
-
-; ------------------------------------------------------------------------------
-; LBA to CHS conversion for 1.44M Floppy (18 sectors/track, 2 heads)
-; Input: AX = LBA
-; Output: CH = Cylinder, DH = Head, CL = Sector (1-based)
-; ------------------------------------------------------------------------------
-lba_to_chs:
-    push bx
-    xor dx, dx
-    mov bx, 18                  ; Sectors per track
-    div bx                      ; AX = LBA / 18, DX = LBA % 18
-    inc dx                      ; Sector is 1-based (1..18)
-    mov cl, dl                  ; CL = Sector number
-
-    xor dx, dx
-    mov bx, 2                   ; Number of heads
-    div bx                      ; AX = Cylinder, DX = Head
-    mov ch, al                  ; CH = Cylinder
-    mov dh, dl                  ; DH = Head
-    pop bx
-    ret
 
 ; ------------------------------------------------------------------------------
 ; Enable A20 Line via Fast A20 gate
@@ -208,9 +193,25 @@ init_protected_mode:
 ; ------------------------------------------------------------------------------
 BITS 16
 boot_drive:      db 0
+align 4
+dap:
+    db 0x10
+    db 0
+dap_count:       dw 1
+dap_offset:      dw KERNEL_LOAD_OFF
+dap_segment:     dw KERNEL_LOAD_SEG
+dap_lba_low:     dd 1
+dap_lba_high:    dd 0
 msg_loading:     db "Loading PweOS kernel...", 13, 10, 0
 msg_disk_error:  db "Disk error loading kernel!", 13, 10, 0
 
-; Pad to 510 bytes and add BIOS magic number
-times 510 - ($ - $$) db 0
+; Legacy USB-HDD firmware often requires an active MBR partition entry.
+; The boot code above loads the kernel directly from LBA 1, so this entry
+; simply marks the remaining floppy-sized image as bootable.
+times 446 - ($ - $$) db 0
+db 0x80, 0x00, 0x02, 0x00       ; Active, start CHS (cyl 0/head 0/sector 2)
+db 0x01, 0x01, 0x12, 0x4F       ; FAT12 type, end CHS (cyl 79/head 1/sector 18)
+dd 1                             ; Start LBA
+dd 2879                          ; Sector count (1.44 MB image minus MBR)
+times 48 db 0                   ; Remaining three partition entries
 dw 0xAA55
